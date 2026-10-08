@@ -64,9 +64,10 @@ def Roku_SSDP():
     print("[+] Starting scan for Roku Devices")
 
     try:
-        # create UDP socket
+        # create UDP socket on SSDP port
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         sock.settimeout(5)
+        sock.bind(('',1900))
 
         # send SSDP discovery request
         sock.sendto(message.encode("utf-8"), ("239.255.255.250", 1900))
