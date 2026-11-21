@@ -10,7 +10,6 @@ from io import BytesIO
 
                                 ###### CONSTANTS ######
 
-
 CONN_TIMEOUT = 5
 TCP_ECP_PORT = 8060     
 UDP_SSDP_PORT = 1900
@@ -25,9 +24,35 @@ connAttempts = 5
                                 ###### Function Defs ######
 
 def Roku_SSDP():
-# this function sends a udp 1900 request to the multicast address to find a roku device.
-    
-    message = (
+# sends udp 1900 message to multicast, and returns a Roku IP.
+    # helpers
+    def create_ssdp_socket():
+    # create UDP socket
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        sock.settimeout(CONN_TIMEOUT)
+        sock.bind(('',UDP_SSDP_PORT))
+        return sock
+
+    def parse_ssdp_to_dict(response: str) -> dict:
+        # parses the SSDP response into a dictionary
+        headers = {}
+        lines = response.split("\r\n")
+
+        # first line is the status line (not a key:value pair)
+        if lines:
+            headers["_status"] = lines[0]
+
+        for line in lines[1:]:
+            if not line.strip():
+                continue    # skip empty lines
+
+            if ":" in line:
+                key, value = line.split(":", 1)     # split only on first colon
+                headers[key.strip().lower()] = value.strip()
+
+        return headers
+
+    ssdpMessage = (
         "M-SEARCH * HTTP/1.1\r\n"
         "HOST: 239.255.255.250:1900\r\n"
         "MAN: \"ssdp:discover\"\r\n"
@@ -37,46 +62,24 @@ def Roku_SSDP():
     try:
         print("[+] Starting scan for Roku Devices")
         sock = create_ssdp_socket()
-        sock.sendto(message.encode("utf-8"), (IPV4_MULTICAST, UDP_SSDP_PORT))
-        data, addr = sock.recvfrom(1024)
+        sock.sendto(ssdpMessage.encode("utf-8"), (IPV4_MULTICAST, UDP_SSDP_PORT))
+        responseData, addr = sock.recvfrom(1024)
 
         print(f"[+] Found device at {addr}")
-        SSDP_Dict = parse_ssdp_to_dict(data.decode("utf-8"))
+        SSDP_Dict = parse_ssdp_to_dict(responseData.decode("utf-8"))
         return sanitize_ipv4(SSDP_Dict["location"])
 
     except Exception as e:
         print(f"[-] {e}")
         return None
 
-def create_ssdp_socket():
-# create UDP socket
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-    sock.settimeout(CONN_TIMEOUT)
-    sock.bind(('',UDP_SSDP_PORT))
-    return sock
-
-def parse_ssdp_to_dict(response: str) -> dict:
-    # parses the SSDP response into a dictionary
-    headers = {}
-    lines = response.split("\r\n")
-
-    # first line is the status line (not a key:value pair)
-    if lines:
-        headers["_status"] = lines[0]
-
-    for line in lines[1:]:
-        if not line.strip():
-            continue    # skip empty lines
-
-        if ":" in line:
-            key, value = line.split(":", 1)     # split only on first colon
-            headers[key.strip().lower()] = value.strip()
-
-    return headers
-
 def sanitize_ipv4(unsanitized):
-    # regex checks for ipv4, group(1) returns ONLY the matching portion
+    # parses a sanitized IP address from a string, or returns None
     sanitized = re.search(r'(\d{1,3}(?:\.\d{1,3}){3})', unsanitized)
+    
+    if sanitized is None:
+        return None
+
     return sanitized.group(1)
 
 def query_roku_device_info(IPV4_addr):
@@ -100,17 +103,12 @@ def query_roku_device_info(IPV4_addr):
     
     return buffer.getvalue()
 
-def validate_RokuECP(IPV4_addr):
-# this function takes an IP address as a string arguement and returns a true boolean value if it determines
-# a device supports Roku External Control Protocol.
+def validate_RokuECP(safeIP):
+# this function takes a SANITIZED IP address as a string arguement and returns a "True" 
+# boolean value if it determines a device supports Roku External Control Protocol.
 
-    # set pattern to regex identifying IPV4
-    pattern = r"^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$"
-    pattern = re.compile(pattern)
-    
-    # match regex pattern against the entered IP
-    if IPV4_addr is not None and re.fullmatch(pattern,IPV4_addr):
-        response = query_roku_device_info(IPV4_addr)
+    if safeIP is not None:
+        response = query_roku_device_info(safeIP)
 
         # parse XML response
         try:
@@ -130,7 +128,7 @@ def validate_RokuECP(IPV4_addr):
             return True 
 
     else:
-        print("[-] "+IPV4_addr+" is not a valid IPV4 address")
+        print("[-] A valid IPV4 address was not recieved")
         return False
 
 
@@ -227,7 +225,7 @@ for connAttempts in range(5):
     
     if roku_ip is None:
         print("Please enter Roku IP: ")
-        roku_ip=input()
+        roku_ip=sanitize_ipv4(input())
 
     elif validate_RokuECP(roku_ip):
         loop_remote(roku_ip)
