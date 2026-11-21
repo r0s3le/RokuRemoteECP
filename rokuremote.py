@@ -10,7 +10,7 @@ from io import BytesIO
 
                                 ###### CONSTANTS ######
 
-CONN_ATTEMPTS = 5
+
 CONN_TIMEOUT = 5
 TCP_ECP_PORT = 8060     
 UDP_SSDP_PORT = 1900
@@ -21,65 +21,42 @@ IPV4_MULTICAST = "239.255.255.250"
 # if you know your Roku's IP, place it here to avoid scanning
 # helpful if you have multiple Roku devices
 roku_ip = None
-
+connAttempts = 5
                                 ###### Function Defs ######
 
 def Roku_SSDP():
 # this function sends a udp 1900 request to the multicast address to find a roku device.
-
-    def CreateSockSSDP():
-    # create UDP socket on SSDP port
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-        sock.settimeout(CONN_TIMEOUT)
-        sock.bind(('',UDP_SSDP_PORT))
-        return sock
-
-    # Roku_SSDP() begins here
+    
     message = (
         "M-SEARCH * HTTP/1.1\r\n"
         "HOST: 239.255.255.250:1900\r\n"
         "MAN: \"ssdp:discover\"\r\n"
         "ST: roku:ecp\r\n"
-        "\r\n"
-    )
-
-    print("[+] Starting scan for Roku Devices")
-
+        "\r\n")
 
     try:
-        sock = CreateSockSSDP()
+        print("[+] Starting scan for Roku Devices")
+        sock = create_ssdp_socket()
         sock.sendto(message.encode("utf-8"), (IPV4_MULTICAST, UDP_SSDP_PORT))
         data, addr = sock.recvfrom(1024)
 
-    except Exception as e:
-        print(f"[-] Error: {e}")
-        return None
-
-    print(f"[+] Found device at {addr}")
-    print(f"[+] SSDP response received\n\n{data.decode("utf-8")}")
-    
-    # check parsed list for service type and ip variables
-    try:
-        SSDP_Dict = ParseResponse(data.decode("utf-8"))
-        if SSDP_Dict["st"] == "roku:ecp":
-            # This only works digit wise, further validation will occur shortly
-            match = re.search(r'(\d{1,3}(?:\.\d{1,3}){3})', SSDP_Dict["location"])
-
-            if match: 
-                if match.group(1) != addr[0]:
-                    raise Exception("IP address of sender and SSDP message dont match")
-
-                return match.group(1)
-
-            else:
-                raise Exception("Invalid Roku SSDP response")
+        print(f"[+] Found device at {addr}")
+        SSDP_Dict = parse_ssdp_to_dict(data.decode("utf-8"))
+        return sanitize_ipv4(SSDP_Dict["location"])
 
     except Exception as e:
         print(f"[-] {e}")
         return None
 
-def ParseResponse(response: str) -> dict:
-    # this nested function parses the SSDP response into a dictionary
+def create_ssdp_socket():
+# create UDP socket
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.settimeout(CONN_TIMEOUT)
+    sock.bind(('',UDP_SSDP_PORT))
+    return sock
+
+def parse_ssdp_to_dict(response: str) -> dict:
+    # parses the SSDP response into a dictionary
     headers = {}
     lines = response.split("\r\n")
 
@@ -97,28 +74,31 @@ def ParseResponse(response: str) -> dict:
 
     return headers
 
+def sanitize_ipv4(unsanitized):
+    # regex checks for ipv4, group(1) returns ONLY the matching portion
+    sanitized = re.search(r'(\d{1,3}(?:\.\d{1,3}){3})', unsanitized)
+    return sanitized.group(1)
 
 def query_roku_device_info(IPV4_addr):
     # build a curl request to port 8060 for ECP
     buffer = BytesIO()              # response buffer
-    rokucurl = pycurl.Curl()        # create the curl object
-    rokucurl.setopt(rokucurl.URL, "http://" + IPV4_addr + ":8060/query/device-info")    # curl URL will return XML response if Roku
-    rokucurl.setopt(rokucurl.TIMEOUT, CONN_TIMEOUT)
-    rokucurl.setopt(rokucurl.WRITEDATA, buffer)      # curl will write to variable
+    query = pycurl.Curl()           # create the curl object
+    query.setopt(query.URL, "http://" + IPV4_addr + ":" + str(TCP_ECP_PORT) + "/query/device-info")
+    query.setopt(query.TIMEOUT, CONN_TIMEOUT)
+    query.setopt(query.WRITEDATA, buffer)      # curl will write to variable
 
     # handle the actual request
     try:
-        rokucurl.perform()
+        query.perform()
 
     except Exception as e:
         print(f"[-] Failed to reach Roku device: {e}")
         return False        # retry loop
 
     finally:
-        rokucurl.close()
+        query.close()
     
     return buffer.getvalue()
-
 
 def validate_RokuECP(IPV4_addr):
 # this function takes an IP address as a string arguement and returns a true boolean value if it determines
@@ -130,12 +110,8 @@ def validate_RokuECP(IPV4_addr):
     
     # match regex pattern against the entered IP
     if IPV4_addr is not None and re.fullmatch(pattern,IPV4_addr):
-        print(f"[+] {IPV4_addr} Accepted") 
-
         response = query_roku_device_info(IPV4_addr)
 
-        #print(response.decode('utf-8'))    # print out response for development
-        
         # parse XML response
         try:
             root = ET.fromstring(response)
@@ -147,17 +123,15 @@ def validate_RokuECP(IPV4_addr):
         # get <ecp-setting-mode> to detect ECP status
         if root.find('ecp-setting-mode').text != "enabled":
             print("[-] External Control Protocol isn't enabled on this device...")
-            return False        # retry loop
+            return False
 
         else:
             print("[+] ECP enabled. Connected to Roku Device!")
-            return True         # exit loop
+            return True 
 
     else:
-        if IPV4_addr is not None:
-            print("[-] "+IPV4_addr+" is not a valid IPV4 address")
-
-        return False        # retry loop
+        print("[-] "+IPV4_addr+" is not a valid IPV4 address")
+        return False
 
 
 
@@ -183,23 +157,17 @@ class RokuECP_Remote:
                         't' : "typetext"}       # special case for typing to Roku
 
     def sendCommand(self,ECP_Command):
-    # This function sends an http post request to the IPV4 address given in arg1 and submits the URL
-    # encoded command from arg2
+    # This function Posts the control string to the Roku's IP
         if ECP_Command is None:
             return True
-        # create buffer and curl object
         buffer = BytesIO()
         rokuRemote = pycurl.Curl()
-
-        # set roku remote object to post and use IPV4_addr and ECP_Command to create URL
-        rokuRemote.setopt(rokuRemote.URL, "http://"+self.IPV4_addr+":8060/"+ECP_Command)
+        rokuRemote.setopt(rokuRemote.URL, "http://" + self.IPV4_addr + ":" + str(TCP_ECP_PORT) + "/" + ECP_Command)
         rokuRemote.setopt(rokuRemote.CONNECTTIMEOUT, 2)
         rokuRemote.setopt(rokuRemote.TIMEOUT, CONN_TIMEOUT)
         rokuRemote.setopt(rokuRemote.WRITEDATA, buffer)
         rokuRemote.setopt(rokuRemote.POST, 1)
         rokuRemote.setopt(rokuRemote.POSTFIELDS, "")
-        
-        # handle send request and handle 
         try:
             rokuRemote.perform()
 
@@ -209,12 +177,10 @@ class RokuECP_Remote:
 
         finally:
             rokuRemote.close()
-
         return True
      
-
     def listen(self):
-    # listener function for reading console input
+    # listener function for reading keyboard input
         command = None
         while command is None:
 
@@ -231,6 +197,7 @@ class RokuECP_Remote:
             return command
 
     def typeText(self):
+
         print("\nWARNING: Sending passwords over HTTP is insecure!\n\nEnter Text:")
         
         # capture user input and break it down into individual keypress events
@@ -245,39 +212,25 @@ class RokuECP_Remote:
         # return enter to the RokuECP_Remote() class call in main       
         return "keypress/enter"
 
-
+def loop_remote(roku_ip):
+# loop the Roku Remote for the rest of the program
+    while True:
+        myRemote = RokuECP_Remote(roku_ip)
+        myRemote.sendCommand(myRemote.listen())
                                  ###### Main Control Structure ######
 
 # validate ip address as a Roku device with ECP enabled
 is_RokuECP = False
-while (is_RokuECP is False) and (CONN_ATTEMPTS > 0): 
-    if roku_ip is None:
-        roku_ip = Roku_SSDP()
+roku_ip = Roku_SSDP()
+
+for connAttempts in range(5): 
+    
     if roku_ip is None:
         print("Please enter Roku IP: ")
         roku_ip=input()
 
-    is_RokuECP = validate_RokuECP(roku_ip)
-    
-    # device has 5 connection attempts
-    if is_RokuECP is True:
-        CONN_ATTEMPTS = 5
-
-    else:
-        CONN_ATTEMPTS -= 1
-
-    while (is_RokuECP is True):
-        # Check if remote object exists
-        try:
-            loopRemote
-
-        # if the object doesnt exist make one    
-        except NameError:
-            loopRemote = RokuECP_Remote(roku_ip)
-
-        is_RokuECP = loopRemote.sendCommand(loopRemote.listen())
-
-    print("[-] Disconnected from Roku device. Reconnecting...")
-
-print("[-] Connection failed. aborting..")
+    elif validate_RokuECP(roku_ip):
+        loop_remote(roku_ip)
+else:
+    print("[-] Connection failed. aborting..")
 
